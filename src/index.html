@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <title>Handoff</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-logo" src="icon.png" alt="" />
+        <div class="brand-text">
+          <h1>Handoff</h1>
+          <p>实时文件直送</p>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="主导航">
+        <button class="nav-item" data-view="receive">
+          <svg class="icon" aria-hidden="true"><use href="#i-inbox"></use></svg>
+          <span class="nav-label"><strong>接收</strong><small>别人写给我</small></span>
+          <span class="nav-count" id="countReceive">0</span>
+        </button>
+        <button class="nav-item" data-view="send">
+          <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+          <span class="nav-label"><strong>发送</strong><small>我写给对方</small></span>
+          <span class="nav-count" id="countSend">0</span>
+        </button>
+        <button class="nav-item" data-view="logs">
+          <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
+          <span class="nav-label"><strong>传输记录</strong><small>实时日志</small></span>
+          <span class="nav-dot hidden" id="logDot"></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="help-card" id="btnHelp">
+          <svg class="icon" aria-hidden="true"><use href="#i-help"></use></svg>
+          <span><strong>使用说明</strong><small>第一次用？点这里</small></span>
+          <svg class="icon chev" aria-hidden="true"><use href="#i-chevron"></use></svg>
+        </button>
+
+        <div class="node-card" title="本机地址">
+          <span class="dot" id="dot"></span>
+          <div class="node-text">
+            <strong id="nodeName">正在启动…</strong>
+            <span id="nodeAddr">—</span>
+          </div>
+        </div>
+        <div class="version" id="version">Handoff</div>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <header class="page-head">
+        <div class="page-title">
+          <h2 id="pageTitle">我授权的文件夹</h2>
+          <p id="pageDesc">对方凭授权码写入这些文件夹。</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn primary" id="btnPrimary">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span id="btnPrimaryText">授权文件夹</span>
+          </button>
+        </div>
+      </header>
+
+      <section class="view" id="view-receive">
+        <div class="summary" id="receiveSummary"></div>
+        <div class="cards" id="shareList"></div>
+        <div class="empty-state" id="shareEmpty">
+          <div class="empty-art receive">
+            <svg class="icon" aria-hidden="true"><use href="#i-inbox"></use></svg>
+          </div>
+          <h3>还没有授权</h3>
+          <p>选一个文件夹，把授权码发给对方。</p>
+          <button class="btn primary" data-action="newShare">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            授权文件夹
+          </button>
+          <ol class="steps">
+            <li><span>1</span>选择文件夹</li>
+            <li><span>2</span>生成授权码</li>
+            <li><span>3</span>发给对方</li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="view hidden" id="view-send">
+        <div class="summary" id="sendSummary"></div>
+        <div class="cards" id="linkList"></div>
+        <div class="empty-state" id="linkEmpty">
+          <div class="empty-art send">
+            <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+          </div>
+          <h3>还没有同步</h3>
+          <p>粘贴对方发来的授权码，选择本地文件夹。</p>
+          <button class="btn primary" data-action="newLink">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+            添加同步
+          </button>
+          <ol class="steps">
+            <li><span>1</span>拿到授权码</li>
+            <li><span>2</span>选本地文件夹</li>
+            <li><span>3</span>自动同步</li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="view hidden" id="view-logs">
+        <div class="log-toolbar">
+          <div class="filters" id="logFilters">
+            <button class="chip active" data-filter="all">全部</button>
+            <button class="chip" data-filter="receive">接收</button>
+            <button class="chip" data-filter="send">发送</button>
+            <button class="chip" data-filter="error">错误</button>
+          </div>
+          <button class="btn ghost sm" id="btnClearLogs">
+            <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+            清空显示
+          </button>
+        </div>
+        <div class="log-page" id="logs"></div>
+        <div class="empty-state small hidden" id="logsEmpty">
+          <div class="empty-art">
+            <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
+          </div>
+          <h3>还没有记录</h3>
+          <p>开始同步后，这里会实时显示每次接收和发送。</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-inbox" viewBox="0 0 24 24">
+      <path d="M4 13h4l2 3h4l2-3h4"></path>
+      <path d="M4 13 6.5 5h11L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"></path>
+    </symbol>
+    <symbol id="i-send" viewBox="0 0 24 24">
+      <path d="M22 2 11 13"></path>
+      <path d="M22 2l-7 20-4-9-9-4z"></path>
+    </symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24">
+      <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+      <path d="m7 9 3 3-3 3"></path>
+      <path d="M13 15h4"></path>
+    </symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24">
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+    </symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24">
+      <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+      <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"></path>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+      <path d="M21 3v6h-6"></path>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24">
+      <path d="M3 6h18"></path>
+      <path d="M8 6V4h8v2"></path>
+      <path d="M19 6l-1 14H6L5 6"></path>
+      <path d="M10 11v5M14 11v5"></path>
+    </symbol>
+    <symbol id="i-more" viewBox="0 0 24 24">
+      <circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"></circle>
+      <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"></circle>
+      <circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"></circle>
+    </symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24">
+      <path d="M4 20h4L18 10l-4-4L4 16z"></path>
+      <path d="m14 6 4 4"></path>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24">
+      <path d="M12 5v14M5 12h14"></path>
+    </symbol>
+    <symbol id="i-help" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9"></circle>
+      <path d="M9.5 9.2a2.6 2.6 0 0 1 5 .9c0 1.8-2.5 2-2.5 3.6"></path>
+      <circle cx="12" cy="17.2" r=".9" fill="currentColor" stroke="none"></circle>
+    </symbol>
+    <symbol id="i-info" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9"></circle>
+      <path d="M12 11v5"></path>
+      <circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"></circle>
+    </symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24">
+      <path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"></path>
+      <path d="M12 9v4"></path>
+      <circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"></circle>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="M20 6 9 17l-5-5"></path>
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24">
+      <rect x="7" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none"></rect>
+      <rect x="13.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none"></rect>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M8 5v14l11-7z" fill="currentColor" stroke="none"></path>
+    </symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24">
+      <path d="M5 12h14"></path>
+      <path d="m13 6 6 6-6 6"></path>
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24">
+      <path d="m9 6 6 6-6 6"></path>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24">
+      <path d="M6 6l12 12M18 6 6 18"></path>
+    </symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24">
+      <rect x="4.5" y="10" width="15" height="10" rx="2"></rect>
+      <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+    </symbol>
+    <symbol id="i-link" viewBox="0 0 24 24">
+      <path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.2 1.2"></path>
+      <path d="M14 11a5 5 0 0 0-7.1 0l-2 2a5 5 0 0 0 7.1 7.1l1.2-1.2"></path>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="M12 3 5 6v5.5c0 4.6 3 7.6 7 9.5 4-1.9 7-4.9 7-9.5V6z"></path>
+      <path d="m9 12 2 2 4-4"></path>
+    </symbol>
+    <symbol id="i-folder-plus" viewBox="0 0 24 24">
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+      <path d="M12 11v6M9 14h6"></path>
+    </symbol>
+  </svg>
+
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal" role="dialog" aria-modal="true">
+      <header class="modal-head">
+        <div class="modal-title">
+          <span class="modal-icon" id="modalIcon"></span>
+          <div>
+            <h3 id="modalTitle">标题</h3>
+            <p id="modalSubtitle"></p>
+          </div>
+        </div>
+        <button class="icon-btn" id="modalClose" aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body" id="modalBody"></div>
+      <footer class="modal-foot">
+        <button class="btn ghost" id="modalCancel">取消</button>
+        <button class="btn primary" id="modalOk">确定</button>
+      </footer>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
