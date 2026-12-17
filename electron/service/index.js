@@ -7,7 +7,7 @@ const { Peer } = require('./client');
 const { State, DEFAULT_PORT } = require('./state');
 const { createPeerServer } = require('./server');
 const { Hub } = require('./watcher');
-const { Logger, humanSize, localAddresses, makePairCode, parsePairCode } = require('./util');
+const { Logger, humanSize, localAddresses, localAddressFor, makePairCode, parsePairCode, parseHostInput, formatHostPort } = require('./util');
 const { isInside, joinRel, normalizeRel } = require('./paths');
 
 function listen(server, port, bind) {
@@ -53,39 +53,114 @@ class HandoffService {
     this.port = 0;
     this.hub = new Hub(this);
     this.uploadCount = 0;
+    this.net = { addresses: localAddresses(), primary: null, peers: new Map(), at: 0 };
+    this.lastSeenLocal = null;
+    this._refreshing = false;
   }
 
-  async start({ port = this.state.data.port || DEFAULT_PORT, bind = '0.0.0.0' } = {}) {
+  async start({ port = this.state.data.port || DEFAULT_PORT, bind = '::' } = {}) {
     if (this.server) return this.port;
     this.server = createPeerServer({
       state: this.state,
       onUpload: (info) => this._noteUpload(info),
       onRename: (info) => this._noteRename(info),
     });
-    this.port = await listen(this.server, port, bind);
+    try {
+      this.port = await listen(this.server, port, bind);
+    } catch (error) {
+      // 系统禁用 IPv6 时退回纯 IPv4 监听
+      if (bind === '::' && ['EAFNOSUPPORT', 'EADDRNOTAVAIL', 'EINVAL'].includes(error.code)) {
+        this.port = await listen(this.server, port, '0.0.0.0');
+      } else {
+        throw error;
+      }
+    }
     this.state.setPort(this.port);
+    await this.refreshNetwork().catch(() => {});
     this.hub.startEnabled();
     this.logger.log('info', `Handoff 已启动，端口 ${this.port}`);
     return this.port;
   }
 
-  _noteUpload({ share, rel, size }) {
+  /* --------------------------------------------------------------- network */
+
+  // 根据路由探测“访问某个对端时本机实际使用的网卡地址”，避免多网卡 / VPN 下显示错网段 IP
+  async refreshNetwork() {
+    const addresses = localAddresses();
+    const probes = ['223.5.5.5', '8.8.8.8', '1.1.1.1', '2400:3200::1', '2001:4860:4860::8888'];
+    const probeResults = await Promise.all(probes.map((probe) => localAddressFor(probe, 500)));
+    const primary = probeResults.find(Boolean) || null;
+    const ordered = primary && addresses.includes(primary)
+      ? [primary, ...addresses.filter((item) => item !== primary)]
+      : addresses.slice();
+    const hosts = [...new Set((this.state.data.links || []).map((link) => link.host).filter(Boolean))];
+    const peerResults = await Promise.all(hosts.map((host) => localAddressFor(host, 600)));
+    const peers = new Map();
+    hosts.forEach((host, index) => {
+      if (peerResults[index]) peers.set(host, peerResults[index]);
+    });
+    this.net = { addresses: ordered, primary: primary || ordered[0] || null, peers, at: Date.now() };
+    return this.net;
+  }
+
+  _refreshNetworkSoon() {
+    if (this._refreshing) return;
+    if (Date.now() - this.net.at < 5000) return;
+    this._refreshing = true;
+    this.refreshNetwork()
+      .catch(() => {})
+      .finally(() => {
+        this._refreshing = false;
+      });
+  }
+
+  orderAddresses(preferred) {
+    const base = this.net.addresses || [];
+    if (!preferred) return base.slice();
+    return [preferred, ...base.filter((item) => item !== preferred)];
+  }
+
+  displayAddressFor(links) {
+    const linked = (links || []).find((link) => {
+      if (!link.enabled || !link.localAddress) return false;
+      return !link.localAddress.startsWith('127.') && !link.localAddress.startsWith('::1');
+    });
+    if (linked) return linked.localAddress;
+    if (this.lastSeenLocal) return this.lastSeenLocal;
+    return this.net.primary || (this.net.addresses || [])[0] || null;
+  }
+
+  _viewAddresses() {
+    const links = (this.state.data.links || []).map((link) => ({
+      enabled: link.enabled !== false,
+      localAddress: this.net.peers.get(link.host) || null,
+    }));
+    return this.orderAddresses(this.displayAddressFor(links));
+  }
+
+  _noteUpload({ share, rel, size, by, localAddress }) {
+    // 记住对方实际连进来的本机地址：之后左下角显示的就是与发送方同局域网的那个 IP
+    if (localAddress && !localAddress.startsWith('127.') && localAddress !== '::1') {
+      this.lastSeenLocal = localAddress;
+    }
     this.uploadCount += 1;
     if (this.uploadCount <= 20 || this.uploadCount % 50 === 0) {
-      this.logger.log('ok', `收到 ${rel}（${humanSize(size)}）`, { share: share.id });
+      const suffix = by ? ` · 来自 ${by}` : '';
+      this.logger.log('ok', `收到 ${rel}（${humanSize(size)}）${suffix}`, { share: share.id, by: by || null });
     }
   }
 
-  _noteRename({ share, from, to }) {
-    this.logger.log('info', `重命名 ${from} → ${to}`, { share: share.id });
+  _noteRename({ share, from, to, by }) {
+    const suffix = by ? `（来自 ${by}）` : '';
+    this.logger.log('info', `重命名 ${from} → ${to}${suffix}`, { share: share.id, by: by || null });
   }
 
   addresses() {
-    return localAddresses();
+    return this._viewAddresses();
   }
 
   shareView(share) {
-    const addresses = localAddresses();
+    const addresses = this._viewAddresses();
     const port = this.port || this.state.data.port || DEFAULT_PORT;
     return {
       ...share,
@@ -95,26 +170,48 @@ class HandoffService {
   }
 
   getState() {
+    this._refreshNetworkSoon();
     const snapshot = this.state.snapshot();
-    const addresses = localAddresses();
     const port = this.port || snapshot.port;
+    const links = snapshot.links.map((link) => ({
+      ...link,
+      stats: { ...link.stats },
+      localAddress: this.net.peers.get(link.host) || null,
+    }));
+    const displayAddress = this.displayAddressFor(links);
+    const addresses = this.orderAddresses(displayAddress);
     return {
       version: this.version,
       node: snapshot.nodeName,
       port,
       addresses,
+      displayAddress,
       dataDir: this.dataDir,
+      settings: this.state.settingsView(),
       shares: snapshot.shares.map((share) => ({
         ...share,
         stats: { ...share.stats },
         pair: addresses.length ? makePairCode(addresses, port, share.id, share.token) : null,
       })),
-      links: snapshot.links,
+      links,
     };
   }
 
   logsSince(seq) {
     return this.logger.since(Number(seq) || 0);
+  }
+
+  /* -------------------------------------------------------------- settings */
+
+  updateSettings(payload = {}) {
+    const before = this.state.data.nodeName;
+    const view = this.state.updateSettings(payload);
+    if (view.nodeName !== before) {
+      // 让发送方标识立即生效
+      this.hub.restartAll();
+    }
+    this.logger.log('info', '设置已更新');
+    return view;
   }
 
   /* ---------------------------------------------------------------- shares */
@@ -195,42 +292,58 @@ class HandoffService {
   /* ----------------------------------------------------------------- links */
 
   async createLink(payload = {}) {
-    let hosts;
-    let port;
+    const pairText = String(payload.pair || '').trim();
+    const hostInput = parseHostInput(payload.host);
+    const portInput = Number(payload.port);
+    const manualPort = Number.isInteger(portInput) && portInput >= 1 && portInput <= 65535 ? portInput : null;
+
     let shareId;
     let token;
+    const candidates = [];
 
-    const pairText = String(payload.pair || '').trim();
     if (pairText) {
       const pair = parsePairCode(pairText);
-      hosts = pair.hosts;
-      port = pair.port;
       shareId = pair.shareId;
       token = pair.token;
+      if (hostInput.host) {
+        // 指定了地址：不扫 IP，先用它握手，成功就直接使用；失败再按授权码里的地址逐个尝试
+        candidates.push({ host: hostInput.host, port: hostInput.port || manualPort || pair.port, manual: true });
+        for (const host of pair.hosts) {
+          if (host !== hostInput.host) candidates.push({ host, port: pair.port, manual: false });
+        }
+      } else {
+        for (const host of pair.hosts) candidates.push({ host, port: pair.port, manual: false });
+      }
     } else {
-      const host = String(payload.host || '').trim();
+      const port = hostInput.port || manualPort;
       shareId = String(payload.shareId || '').trim();
       token = String(payload.token || '').trim();
-      port = Number(payload.port);
-      if (!host || !shareId || !token || !Number.isInteger(port) || port < 1 || port > 65535) {
+      if (!hostInput.host || !shareId || !token || !port) {
         throw new Error('请粘贴授权码，或填写地址、端口、共享 ID 和令牌');
       }
-      hosts = [host];
+      candidates.push({ host: hostInput.host, port, manual: true });
     }
 
     const errors = [];
     let reachable = null;
-    for (const host of hosts) {
+    for (const candidate of candidates) {
       try {
-        const peer = new Peer({ host, port, shareId, token, timeout: 5000 });
+        const peer = new Peer({
+          host: candidate.host,
+          port: candidate.port,
+          shareId,
+          token,
+          timeout: candidate.manual ? 4000 : 5000,
+        });
         const info = await peer.ping();
-        reachable = { host, info };
+        reachable = { host: candidate.host, port: candidate.port, info };
         break;
       } catch (error) {
-        errors.push(`${host}：${error.message}`);
+        errors.push(`${formatHostPort(candidate.host, candidate.port)}：${error.message}`);
       }
     }
     if (!reachable) throw new Error(`连接失败：${errors.slice(0, 3).join('；')}`);
+    const port = reachable.port;
 
     const rawLocal = String(payload.localDir || '').trim();
     if (!rawLocal) throw new Error('请选择要发送的文件夹');
@@ -273,9 +386,10 @@ class HandoffService {
       this.logger.log('warn', '对方共享未开启删除权限，镜像删除不会生效', { link: link.id });
     }
     this.hub.start(link.id);
-    this.logger.log('ok', `新建同步：${link.localDir} → ${reachable.host}:${port}/${remoteSubdir || '.'}`, {
+    this.logger.log('ok', `新建同步：${link.localDir} → ${formatHostPort(reachable.host, port)}/${remoteSubdir || '.'}`, {
       link: link.id,
     });
+    this.refreshNetwork().catch(() => {});
     return link;
   }
 
@@ -339,6 +453,7 @@ class HandoffService {
       /* index cleanup is best effort */
     }
     this.logger.log('info', '已删除同步', { link: linkId });
+    this.refreshNetwork().catch(() => {});
   }
 
   syncLink(linkId) {

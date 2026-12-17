@@ -9,8 +9,8 @@ const { pipeline } = require('node:stream/promises');
 const { normalizeRel, safeJoin } = require('./paths');
 
 const MAX_UPLOAD = Number(process.env.HANDOFF_MAX_MB || 8192) * 1024 * 1024;
-const MANIFEST_LIMIT = 200000;
-const ROUTE = /^\/api\/v1\/shares\/([A-Za-z0-9_-]{1,64})\/(ping|manifest|file|mkdir|rename)$/;
+const MANIFEST_LIMIT = 1000000;
+const ROUTE = /^\/api\/v1\/shares\/([A-Za-z0-9_-]{1,64})\/(ping|manifest|file|mkdir|rename|rmdir)$/;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -68,11 +68,28 @@ function readJson(req, limit = 1024 * 1024) {
   });
 }
 
-async function buildManifest(root) {
-  const files = {};
+// 流式输出清单，避免超大目录一次性拼成巨大 JSON；超过上限时带 truncated 标记，客户端不会据此清空索引
+async function sendManifest(res, root) {
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  const write = (chunk) => new Promise((resolve) => {
+    if (res.destroyed || res.writableEnded) {
+      resolve();
+      return;
+    }
+    if (res.write(chunk)) resolve();
+    else res.once('drain', resolve);
+  });
+  await write('{"ok":true,"files":{');
   let count = 0;
+  let first = true;
+  let truncated = false;
 
   async function visit(dir, relativeDir) {
+    if (truncated || res.destroyed) return;
     let entries;
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -80,6 +97,7 @@ async function buildManifest(root) {
       return;
     }
     for (const entry of entries) {
+      if (truncated || res.destroyed) return;
       if (entry.name.startsWith('.handoff')) continue;
       const rel = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
       const full = path.join(dir, entry.name);
@@ -95,14 +113,37 @@ async function buildManifest(root) {
       } catch {
         continue;
       }
-      files[rel] = [info.size, Math.round(info.mtimeMs)];
+      if (count >= MANIFEST_LIMIT) {
+        truncated = true;
+        return;
+      }
+      await write(`${first ? '' : ','}${JSON.stringify(rel)}:[${info.size},${Math.round(info.mtimeMs)}]`);
+      first = false;
       count += 1;
-      if (count > MANIFEST_LIMIT) throw new HttpError(413, '文件过多');
     }
   }
 
   await visit(root, '');
-  return files;
+  await write(`}${truncated ? ',"truncated":true' : ''}}`);
+  res.end();
+}
+
+function senderOf(req) {
+  const raw = String(req.headers['x-handoff-node'] || '').trim();
+  if (!raw) return '';
+  try {
+    return decodeURIComponent(raw).trim().slice(0, 64);
+  } catch {
+    return raw.slice(0, 64);
+  }
+}
+
+// 对端连进来时命中的本机地址（去掉 IPv4-mapped 前缀），用于显示“与发送方同局域网”的本机 IP
+function socketLocalAddress(req) {
+  const raw = String((req.socket && req.socket.localAddress) || '');
+  if (!raw) return '';
+  if (raw.startsWith('::ffff:')) return raw.slice(7);
+  return raw;
 }
 
 function bearer(req) {
@@ -142,6 +183,21 @@ async function assertRealInside(root, target) {
   }
 }
 
+async function assertRealPathInside(root, target) {
+  let rootReal;
+  let targetReal;
+  try {
+    rootReal = await fs.promises.realpath(root);
+    targetReal = await fs.promises.realpath(target);
+  } catch (error) {
+    throw new HttpError(400, `路径不可用：${error.message}`);
+  }
+  const relative = path.relative(rootReal, targetReal);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new HttpError(400, '路径越界');
+  }
+}
+
 async function handleRequest({ req, res, state, onUpload, onRename }) {
   const url = new URL(req.url, 'http://localhost');
   const match = url.pathname.match(ROUTE);
@@ -173,8 +229,38 @@ async function handleRequest({ req, res, state, onUpload, onRename }) {
 
   if (action === 'manifest') {
     if (req.method !== 'GET') throw new HttpError(405, '方法不允许');
-    const files = await buildManifest(share.path);
-    sendJson(res, 200, { ok: true, files });
+    await sendManifest(res, share.path);
+    return;
+  }
+
+  if (action === 'rmdir') {
+    if (req.method !== 'POST') throw new HttpError(405, '方法不允许');
+    if (!share.allowDelete) throw new HttpError(403, '不允许删除文件');
+    const body = await readJson(req);
+    const rel = relativePath(body.path || '');
+    if (!rel) throw new HttpError(400, '缺少 path');
+    const target = resolveSafe(share.path, rel);
+    let info = null;
+    try {
+      info = await fs.promises.stat(target);
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        sendJson(res, 200, { ok: true, path: rel });
+        return;
+      }
+      throw new HttpError(400, `删除失败：${error.message}`);
+    }
+    if (!info.isDirectory()) throw new HttpError(400, '目标不是文件夹');
+    await assertRealPathInside(share.path, target);
+    try {
+      await fs.promises.rmdir(target);
+    } catch (error) {
+      if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST' || error.code === 'EPERM' || error.code === 'EBUSY') {
+        throw new HttpError(409, '文件夹非空或无法删除');
+      }
+      throw new HttpError(400, `删除失败：${error.message}`);
+    }
+    sendJson(res, 200, { ok: true, path: rel });
     return;
   }
 
@@ -225,14 +311,23 @@ async function handleRequest({ req, res, state, onUpload, onRename }) {
     } catch (error) {
       throw new HttpError(400, `重命名失败：${error.message}`);
     }
-    onRename?.({ share, from, to, size: info.size });
+    onRename?.({ share, from, to, size: info.size, by: senderOf(req) });
     sendJson(res, 200, { ok: true, from, to });
     return;
   }
 
   if (action === 'file') {
     if (req.method === 'PUT') {
-      await handleUpload({ req, res, state, share, url, onUpload });
+      await handleUpload({
+        req,
+        res,
+        state,
+        share,
+        url,
+        onUpload,
+        by: senderOf(req),
+        localAddress: socketLocalAddress(req),
+      });
       return;
     }
     if (req.method === 'DELETE') {
@@ -260,7 +355,7 @@ async function handleRequest({ req, res, state, onUpload, onRename }) {
   throw new HttpError(404, 'Not found');
 }
 
-async function handleUpload({ req, res, state, share, url, onUpload }) {
+async function handleUpload({ req, res, state, share, url, onUpload, by = '', localAddress = '' }) {
   const rawLength = req.headers['content-length'];
   const length = Number(rawLength);
   if (!Number.isFinite(length) || length < 0) throw new HttpError(411, '缺少 Content-Length');
@@ -301,7 +396,7 @@ async function handleUpload({ req, res, state, share, url, onUpload }) {
   }
 
   state.touchShare(share.id, length);
-  onUpload?.({ share, rel, size: length });
+  onUpload?.({ share, rel, size: length, by, localAddress });
   sendJson(res, 200, { ok: true, path: rel, size: length });
 }
 

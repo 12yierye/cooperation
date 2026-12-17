@@ -24,5 +24,8 @@ contextBridge.exposeInMainWorld('handoff', {
   testLink: (linkId) => invoke('handoff:test-link', linkId),
   mkdirRemote: (linkId, rel) => invoke('handoff:mkdir-remote', linkId, rel),
 
+  updateSettings: (payload) => invoke('handoff:update-settings', payload),
+  openDataDir: () => invoke('handoff:open-data-dir'),
+
   copyText: (text) => invoke('handoff:copy-text', text),
 });

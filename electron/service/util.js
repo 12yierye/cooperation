@@ -1,7 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const dgram = require('node:dgram');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 
 function nowIso() {
@@ -28,6 +30,11 @@ function humanSize(value) {
 }
 
 function addressRank(address) {
+  if (address.includes(':')) {
+    const lower = address.toLowerCase();
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return 4;
+    return 5;
+  }
   if (address.startsWith('100.')) {
     const second = Number(address.split('.')[1]);
     if (second >= 64 && second <= 127) return 0;
@@ -38,7 +45,12 @@ function addressRank(address) {
     const second = Number(address.split('.')[1]);
     if (second >= 16 && second <= 31) return 3;
   }
-  return 5;
+  return 3.5;
+}
+
+function isLinkLocalV6(address) {
+  const lower = String(address || '').toLowerCase();
+  return lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb');
 }
 
 function localAddresses() {
@@ -47,13 +59,95 @@ function localAddresses() {
   for (const entries of Object.values(interfaces)) {
     for (const info of entries || []) {
       const family = info.family;
-      if (family !== 'IPv4' && family !== 4) continue;
       if (info.internal) continue;
-      if (info.address.startsWith('169.254.')) continue;
-      found.push(info.address);
+      if (family === 'IPv4' || family === 4) {
+        if (info.address.startsWith('169.254.')) continue;
+        found.push(info.address);
+      } else if (family === 'IPv6' || family === 6) {
+        // 链路本地地址需要网卡作用域，可用性太差，暂不收录
+        if (isLinkLocalV6(info.address)) continue;
+        found.push(info.address);
+      }
     }
   }
   return [...new Set(found)].sort((a, b) => addressRank(a) - addressRank(b) || a.localeCompare(b));
+}
+
+function isIPv6(host) {
+  return net.isIP(String(host || '')) === 6 || String(host || '').includes(':');
+}
+
+function stripBrackets(host) {
+  const text = String(host || '').trim();
+  if (text.startsWith('[') && text.endsWith(']')) return text.slice(1, -1);
+  return text;
+}
+
+function formatHostPort(host, port) {
+  const value = stripBrackets(host);
+  return isIPv6(value) ? `[${value}]:${port}` : `${value}:${port}`;
+}
+
+// 把用户输入的地址拆成 host + 可选 port，兼容 [::1]:8787 / 192.168.1.5:8787 / http://host/
+function parseHostInput(text) {
+  let raw = String(text || '').trim();
+  if (!raw) return { host: '', port: null };
+  raw = raw.replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, '');
+  const bracketed = raw.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (bracketed) {
+    const port = bracketed[2] ? Number(bracketed[2]) : null;
+    return { host: bracketed[1], port: Number.isInteger(port) ? port : null };
+  }
+  const colons = (raw.match(/:/g) || []).length;
+  if (colons === 1) {
+    const [host, portText] = raw.split(':');
+    if (/^\d+$/.test(portText)) {
+      const port = Number(portText);
+      return { host, port: Number.isInteger(port) ? port : null };
+    }
+  }
+  return { host: raw, port: null };
+}
+
+// 让系统按路由表选出口：UDP connect 不会真的发包，返回的本地地址就是访问该目标时使用的网卡地址
+function localAddressFor(host, timeout = 800) {
+  return new Promise((resolve) => {
+    const target = stripBrackets(host);
+    if (!target) {
+      resolve(null);
+      return;
+    }
+    const family = net.isIP(target) === 6 ? 'udp6' : 'udp4';
+    let socket = null;
+    let done = false;
+    let timer = null;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try {
+        socket?.close();
+      } catch {
+        /* ignore */
+      }
+      resolve(value || null);
+    };
+    try {
+      socket = dgram.createSocket(family);
+      socket.once('error', () => finish(null));
+      socket.connect(9, target, () => {
+        try {
+          finish(socket.address().address);
+        } catch {
+          finish(null);
+        }
+      });
+      timer = setTimeout(() => finish(null), timeout);
+      timer.unref?.();
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 function makePairCode(hosts, port, shareId, token) {
@@ -76,7 +170,7 @@ function parsePairCode(text) {
 
   let hosts = payload.h || [];
   if (typeof hosts === 'string') hosts = [hosts];
-  hosts = hosts.map((host) => String(host).trim()).filter(Boolean);
+  hosts = hosts.map((host) => stripBrackets(host)).filter(Boolean);
   const port = Number(payload.p);
   const shareId = String(payload.s || '').trim();
   const token = String(payload.t || '').trim();
@@ -86,17 +180,45 @@ function parsePairCode(text) {
   return { hosts, port, shareId, token };
 }
 
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
 class Logger {
-  constructor({ file = null, capacity = 800, onRecord = null } = {}) {
+  constructor({ file = null, capacity = 800, onRecord = null, maxBytes = MAX_LOG_BYTES } = {}) {
     this.buffer = [];
     this.capacity = capacity;
     this.seq = 0;
     this.onRecord = onRecord;
+    this.file = file;
+    this.maxBytes = maxBytes;
+    this.written = 0;
     this.stream = null;
     if (file) {
-      this.stream = fs.createWriteStream(file, { flags: 'a' });
-      this.stream.on('error', () => {});
+      this._open();
     }
+  }
+
+  _open() {
+    if (!this.file) return;
+    try {
+      this.written = fs.existsSync(this.file) ? fs.statSync(this.file).size : 0;
+    } catch {
+      this.written = 0;
+    }
+    this.stream = fs.createWriteStream(this.file, { flags: 'a' });
+    this.stream.on('error', () => {});
+  }
+
+  _rotate() {
+    if (!this.file) return;
+    try {
+      this.stream?.end();
+      this.stream = null;
+      fs.rmSync(`${this.file}.1`, { force: true });
+      fs.renameSync(this.file, `${this.file}.1`);
+    } catch {
+      /* 轮转失败不阻塞写入 */
+    }
+    this._open();
   }
 
   log(level, message, fields = {}) {
@@ -108,8 +230,11 @@ class Logger {
     this.buffer.push(record);
     if (this.buffer.length > this.capacity) this.buffer.shift();
     if (this.stream) {
+      if (this.written >= this.maxBytes) this._rotate();
       try {
-        this.stream.write(`${JSON.stringify(record)}\n`);
+        const line = `${JSON.stringify(record)}\n`;
+        this.written += Buffer.byteLength(line);
+        this.stream.write(line);
       } catch {
         /* logging must never break a transfer */
       }
@@ -144,6 +269,11 @@ module.exports = {
   newToken,
   humanSize,
   localAddresses,
+  localAddressFor,
+  isIPv6,
+  stripBrackets,
+  formatHostPort,
+  parseHostInput,
   makePairCode,
   parsePairCode,
   Logger,

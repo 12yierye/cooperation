@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const http = require('node:http');
 
+const { stripBrackets } = require('./util');
+
 class PeerError extends Error {
   constructor(message, status) {
     super(message);
@@ -12,12 +14,22 @@ class PeerError extends Error {
 }
 
 class Peer {
-  constructor({ host, port, shareId, token, timeout = 30000 }) {
-    this.host = host;
+  constructor({ host, port, shareId, token, timeout = 30000, node = '' }) {
+    this.host = stripBrackets(host);
     this.port = Number(port);
     this.shareId = shareId;
     this.token = token;
     this.timeout = timeout;
+    this.node = String(node || '').trim();
+  }
+
+  _nodeHeader() {
+    if (!this.node) return {};
+    try {
+      return { 'X-Handoff-Node': encodeURIComponent(this.node) };
+    } catch {
+      return {};
+    }
   }
 
   _path(suffix) {
@@ -30,6 +42,7 @@ class Peer {
       const headers = {
         Authorization: `Bearer ${this.token}`,
         Accept: 'application/json',
+        ...this._nodeHeader(),
       };
       if (payload) {
         headers['Content-Type'] = 'application/json';
@@ -83,11 +96,15 @@ class Peer {
       if (!Array.isArray(meta) || meta.length !== 2) continue;
       cleaned[rel] = [Number(meta[0]), Number(meta[1])];
     }
-    return cleaned;
+    return { files: cleaned, truncated: Boolean(payload && payload.truncated) };
   }
 
   mkdir(rel) {
     return this._request('POST', '/mkdir', { path: rel });
+  }
+
+  rmdir(rel) {
+    return this._request('POST', '/rmdir', { path: rel });
   }
 
   rename(from, to) {
@@ -119,6 +136,7 @@ class Peer {
             'Content-Length': stat.size,
             'X-Handoff-Mtime': String(Math.round(stat.mtimeMs)),
             'Content-Type': 'application/octet-stream',
+            ...this._nodeHeader(),
           },
         },
         (response) => {

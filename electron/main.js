@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, nativeTheme, shell } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -24,6 +24,15 @@ app.setName('Handoff');
 // 必须与安装包的 appId 一致，否则任务栏分组和系统通知会对不上
 app.setAppUserModelId('com.handoff.desktop');
 
+// 指定独立数据目录时，同时作为独立 profile，避免与正在运行的正式实例抢单实例锁
+if (process.env.HANDOFF_DATA_DIR) {
+  try {
+    app.setPath('userData', process.env.HANDOFF_DATA_DIR);
+  } catch {
+    /* ignore */
+  }
+}
+
 const hasLock = app.requestSingleInstanceLock();
 if (!hasLock) {
   // 已有实例在跑，结束本进程；顶层 return 可以阻止下面继续注册启动流程
@@ -33,9 +42,87 @@ if (!hasLock) {
 
 let service = null;
 let windowRef = null;
+let tray = null;
 let stopping = false;
+let isQuitting = false;
+let trayPrompting = false;
+
+function currentSettings() {
+  try {
+    return service.state.settingsView();
+  } catch {
+    return { theme: 'dark', closeAction: 'tray', trayTipDismissed: false, nodeName: 'Handoff' };
+  }
+}
+
+function windowBackground(settings) {
+  const theme = settings.theme || 'dark';
+  const light = theme === 'light' || (theme === 'system' && !nativeTheme.shouldUseDarkColors);
+  return light ? '#f4f6fa' : '#060a12';
+}
+
+function showMainWindow() {
+  if (!windowRef) return;
+  if (windowRef.isMinimized()) windowRef.restore();
+  windowRef.show();
+  windowRef.focus();
+}
+
+// 第一次关闭到托盘时提醒一次，带「不再提醒」复选框
+async function remindTrayOnce() {
+  const settings = currentSettings();
+  if (settings.trayTipDismissed || trayPrompting) return;
+  trayPrompting = true;
+  trace('tray tip shown');
+  try {
+    const result = await dialog.showMessageBox({
+      type: 'info',
+      title: 'Handoff 仍在后台运行',
+      message: 'Handoff 已最小化到托盘，同步会继续进行。',
+      detail: '点击右下角托盘图标可以重新打开或彻底退出；关闭行为可以随时在「设置」里修改。',
+      buttons: ['知道了'],
+      defaultId: 0,
+      noLink: true,
+      checkboxLabel: '不再提醒',
+      checkboxChecked: false,
+    });
+    if (result.checkboxChecked) {
+      service.updateSettings({ trayTipDismissed: true });
+    }
+  } catch (error) {
+    trace(`tray tip failed: ${error.stack || error}`);
+  } finally {
+    trayPrompting = false;
+  }
+}
+
+function createTray() {
+  if (tray) return;
+  try {
+    const iconPath = path.join(__dirname, '..', 'src', 'icon.png');
+    const image = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+    tray = new Tray(image);
+    tray.setToolTip('Handoff');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开 Handoff', click: () => showMainWindow() },
+      { type: 'separator' },
+      {
+        label: '退出',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]));
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  } catch (error) {
+    trace(`tray failed: ${error.stack || error}`);
+  }
+}
 
 function createWindow() {
+  const settings = currentSettings();
   windowRef = new BrowserWindow({
     width: 1280,
     height: 880,
@@ -44,7 +131,7 @@ function createWindow() {
     show: false,
     title: 'Handoff',
     icon: path.join(__dirname, '..', 'src', 'icon.png'),
-    backgroundColor: '#060a12',
+    backgroundColor: windowBackground(settings),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -52,6 +139,18 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  windowRef.on('close', (event) => {
+    trace(`close event isQuitting=${isQuitting}`);
+    if (isQuitting) return;
+    const action = currentSettings().closeAction;
+    trace(`close action=${action}`);
+    if (action !== 'tray') return;
+    event.preventDefault();
+    windowRef.hide();
+    trace('window hidden to tray');
+    remindTrayOnce();
   });
 
   windowRef.once('ready-to-show', () => windowRef.show());
@@ -109,6 +208,13 @@ function createWindow() {
   const closeAfter = Number(process.env.HANDOFF_CLOSE_AFTER || 0);
   if (closeAfter > 0) {
     setTimeout(() => windowRef?.close(), closeAfter);
+    if (!process.env.HANDOFF_SHOT) {
+      // 调试用：触发关闭后再兜底退出，避免最小化到托盘后脚本一直挂着
+      setTimeout(() => {
+        isQuitting = true;
+        app.quit();
+      }, closeAfter + 1500);
+    }
   }
 }
 
@@ -156,6 +262,16 @@ function registerIpc() {
   });
   handle('handoff:test-link', (linkId) => service.testLink(linkId));
   handle('handoff:mkdir-remote', (linkId, rel) => service.mkdirRemote(linkId, rel));
+  handle('handoff:update-settings', (payload) => {
+    const view = service.updateSettings(payload);
+    if (windowRef) windowRef.setBackgroundColor(windowBackground(view));
+    return view;
+  });
+  handle('handoff:open-data-dir', async () => {
+    const error = await shell.openPath(service.dataDir);
+    if (error) throw new Error(error);
+    return true;
+  });
   handle('handoff:copy-text', (text) => {
     clipboard.writeText(String(text || ''));
     return true;
@@ -169,12 +285,17 @@ async function boot() {
 
   service = new HandoffService({ dataDir, version: app.getVersion() });
   const requestedPort = Number(process.env.HANDOFF_PORT || service.state.data.port || 8787);
-  const bind = process.env.HANDOFF_BIND || '0.0.0.0';
+  // 默认双栈监听，纯 IPv6 网络也能接收；不支持时由 service 内部退回 0.0.0.0
+  const bind = process.env.HANDOFF_BIND || '::';
   const port = await service.start({ port: requestedPort, bind });
   trace(`listening on ${bind}:${port}`);
 
   registerIpc();
+  createTray();
   createWindow();
+  nativeTheme.on('updated', () => {
+    if (windowRef) windowRef.setBackgroundColor(windowBackground(currentSettings()));
+  });
   trace('window created');
 }
 
@@ -189,11 +310,7 @@ app.whenReady().then(boot).catch((error) => {
 });
 
 app.on('second-instance', () => {
-  if (windowRef) {
-    if (windowRef.isMinimized()) windowRef.restore();
-    windowRef.show();
-    windowRef.focus();
-  }
+  showMainWindow();
 });
 
 app.on('window-all-closed', () => {
@@ -202,6 +319,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   trace('before-quit');
+  isQuitting = true;
   if (stopping) return;
   stopping = true;
   try {
@@ -209,6 +327,15 @@ app.on('before-quit', () => {
   } catch {
     /* shutdown must not block quitting */
   }
+});
+
+app.on('will-quit', () => {
+  try {
+    tray?.destroy();
+  } catch {
+    /* ignore */
+  }
+  tray = null;
 });
 
 app.on('web-contents-created', (_event, contents) => {

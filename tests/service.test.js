@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { HandoffService } = require('../electron/service');
+const { makePairCode, parsePairCode, parseHostInput, formatHostPort } = require('../electron/service/util');
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -69,6 +70,7 @@ async function main() {
   const serviceA = new HandoffService({ dataDir: path.join(root, 'data-a'), version: 'test' });
   const serviceB = new HandoffService({ dataDir: path.join(root, 'data-b'), version: 'test' });
   let serviceB2 = null;
+  let serviceC = null;
 
   try {
     const portA = await serviceA.start({ port: await freePort(), bind: '127.0.0.1' });
@@ -208,6 +210,12 @@ async function main() {
     assert.ok(state.links.length === 1);
     assert.ok(state.links[0].stats.files > 0);
     assert.ok(serviceB.logsSince(0).length > 0);
+    // 本机地址：应有路由探测出的主地址，并能给出与对端同网卡的本地地址
+    assert.ok(state.displayAddress && state.addresses.includes(state.displayAddress));
+    assert.strictEqual(state.links[0].localAddress, '127.0.0.1');
+    const stateA = serviceA.getState();
+    assert.ok(stateA.displayAddress && stateA.addresses.includes(stateA.displayAddress));
+    assert.ok(stateA.settings && stateA.settings.theme === 'dark');
 
     serviceB.stop();
     fs.renameSync(path.join(localDir, 'renamed.txt'), path.join(localDir, 'renamed2.txt'));
@@ -223,8 +231,26 @@ async function main() {
     const mirrorDir = path.join(root, 'mirror');
     const mirrorLocal = path.join(root, 'mirror-local');
     fs.mkdirSync(mirrorLocal);
+    fs.mkdirSync(path.join(mirrorLocal, 'sub'));
     fs.writeFileSync(path.join(mirrorLocal, 'keep.txt'), 'keep', 'utf8');
     fs.writeFileSync(path.join(mirrorLocal, 'drop.txt'), 'drop', 'utf8');
+    fs.writeFileSync(path.join(mirrorLocal, 'sub', 'inner.txt'), 'inner', 'utf8');
+
+    const savedSettings = serviceB2.updateSettings({
+      theme: 'light',
+      closeAction: 'quit',
+      trayTipDismissed: true,
+      nodeName: '测试发送端',
+    });
+    assert.strictEqual(savedSettings.theme, 'light');
+    assert.strictEqual(savedSettings.closeAction, 'quit');
+    assert.strictEqual(savedSettings.trayTipDismissed, true);
+    assert.strictEqual(savedSettings.nodeName, '测试发送端');
+    assert.throws(() => serviceB2.updateSettings({ theme: 'blue' }), /主题/);
+    assert.throws(() => serviceB2.updateSettings({ closeAction: 'hide' }), /关闭行为/);
+    assert.throws(() => serviceB2.updateSettings({ nodeName: '   ' }), /节点名称/);
+    assert.strictEqual(serviceB2.getState().settings.nodeName, '测试发送端');
+
     const mirrorShare = serviceA.createShare({ name: 'mirror', path: mirrorDir, allowDelete: true });
     await serviceB2.createLink({
       name: 'mirror',
@@ -236,17 +262,73 @@ async function main() {
       mirrorDelete: true,
     });
     await waitFor(
-      () => fs.existsSync(path.join(mirrorDir, 'keep.txt')) && fs.existsSync(path.join(mirrorDir, 'drop.txt')),
+      () => fs.existsSync(path.join(mirrorDir, 'keep.txt'))
+        && fs.existsSync(path.join(mirrorDir, 'drop.txt'))
+        && fs.existsSync(path.join(mirrorDir, 'sub', 'inner.txt')),
       30000,
       'mirror initial sync',
+    );
+
+    // 日志里要记录是谁发来的
+    assert.ok(
+      serviceA.logsSince(0).some((record) => record.by === '测试发送端' && /来自 测试发送端/.test(record.msg)),
+      'receive log should carry sender name',
     );
 
     fs.unlinkSync(path.join(mirrorLocal, 'drop.txt'));
     await waitFor(() => !fs.existsSync(path.join(mirrorDir, 'drop.txt')), 30000, 'mirror delete');
     assert.ok(fs.existsSync(path.join(mirrorDir, 'keep.txt')));
 
+    // 空文件夹也要跟随删除
+    fs.rmSync(path.join(mirrorLocal, 'sub'), { recursive: true, force: true });
+    await waitFor(() => !fs.existsSync(path.join(mirrorDir, 'sub')), 30000, 'mirror dir delete');
+    assert.ok(fs.existsSync(path.join(mirrorDir, 'keep.txt')));
+
+    // 授权码 + 指定地址：应先用指定地址握手，不再先扫授权码里的地址
+    const prioLocal = path.join(root, 'prio-local');
+    fs.mkdirSync(prioLocal);
+    const pairWithDeadHost = makePairCode(['192.0.2.1', '127.0.0.1'], portA, share.id, share.token);
+    const startedAt = Date.now();
+    const prioLink = await serviceB2.createLink({ pair: pairWithDeadHost, host: '127.0.0.1', localDir: prioLocal });
+    const elapsed = Date.now() - startedAt;
+    assert.strictEqual(prioLink.host, '127.0.0.1');
+    assert.ok(elapsed < 3000, `指定地址应优先握手，耗时 ${elapsed}ms`);
+    assert.ok(parsePairCode(pairWithDeadHost).hosts.includes('192.0.2.1'));
+    assert.strictEqual(formatHostPort('::1', 8787), '[::1]:8787');
+    assert.deepStrictEqual(parseHostInput('[2001:db8::1]:9000'), { host: '2001:db8::1', port: 9000 });
+    assert.deepStrictEqual(parseHostInput('192.168.1.9:8787'), { host: '192.168.1.9', port: 8787 });
+    assert.deepStrictEqual(parseHostInput('http://192.168.1.9/'), { host: '192.168.1.9', port: null });
+
+    // IPv6 对端：双栈 / IPv6 监听与连接
+    serviceC = new HandoffService({ dataDir: path.join(root, 'data-c'), version: 'test' });
+    try {
+      const portC = await serviceC.start({ port: await freePort(), bind: '::1' });
+      const shareC = serviceC.createShare({ name: 'v6', path: path.join(root, 'share6') });
+      const v6Local = path.join(root, 'v6-local');
+      fs.mkdirSync(v6Local);
+      const v6Link = await serviceB2.createLink({
+        host: '[::1]',
+        port: portC,
+        shareId: shareC.id,
+        token: shareC.token,
+        localDir: v6Local,
+      });
+      assert.strictEqual(v6Link.host, '::1');
+      fs.writeFileSync(path.join(v6Local, 'v6.txt'), 'ipv6 ok', 'utf8');
+      await waitFor(() => fs.existsSync(path.join(root, 'share6', 'v6.txt')), 30000, 'ipv6 sync');
+      const info = await serviceB2.testLink(v6Link.id);
+      assert.strictEqual(info.ok, true);
+    } catch (error) {
+      if (error.code === 'EAFNOSUPPORT' || error.code === 'EADDRNOTAVAIL') {
+        console.log('SKIP ipv6 test:', error.code);
+      } else {
+        throw error;
+      }
+    }
+
     console.log('ALL SERVICE TESTS PASSED');
   } finally {
+    serviceC?.stop();
     serviceB2?.stop();
     serviceB.stop();
     serviceA.stop();

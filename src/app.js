@@ -12,6 +12,9 @@ const app = {
   filter: 'all',
   view: 'receive',
   modal: null,
+  modalCleanup: null,
+  settingsDraft: null,
+  themeMode: 'dark',
   menu: null,
   online: null,
   unread: false,
@@ -98,6 +101,30 @@ function fmtClock(iso) {
   return date.toLocaleTimeString('zh-CN', { hour12: false });
 }
 
+function fmtHostPort(host, port) {
+  const value = String(host || '');
+  return value.includes(':') ? `[${value}]:${port}` : `${value}:${port}`;
+}
+
+const systemLight = window.matchMedia('(prefers-color-scheme: light)');
+
+function resolveTheme(mode) {
+  if (mode === 'light') return 'light';
+  if (mode === 'dark') return 'dark';
+  return systemLight.matches ? 'light' : 'dark';
+}
+
+function applyTheme(mode) {
+  app.themeMode = mode || 'dark';
+  const resolved = resolveTheme(app.themeMode);
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.style.colorScheme = resolved;
+}
+
+systemLight.addEventListener('change', () => {
+  if (app.themeMode === 'system') applyTheme('system');
+});
+
 function cleanError(error) {
   let text = error && error.message ? String(error.message) : String(error);
   const marker = text.lastIndexOf('Error: ');
@@ -175,17 +202,19 @@ function renderAll(force = false) {
 
 function renderHeader() {
   if (app.info) {
-    $('#version').textContent = `Handoff v${app.info.version}`;
+    const versionEl = $('#settingsVersion');
+    if (versionEl) versionEl.textContent = `v${app.info.version}`;
+    document.title = `Handoff v${app.info.version}`;
   }
   const data = app.data;
   if (!data) return;
   $('#nodeName').textContent = data.node || 'Handoff';
   const addresses = data.addresses || [];
-  const address = addresses.length ? `${addresses[0]}:${data.port}` : `端口 ${data.port}`;
+  const primary = data.displayAddress || addresses[0] || null;
   const nodeAddr = $('#nodeAddr');
-  nodeAddr.textContent = address;
+  nodeAddr.textContent = primary ? fmtHostPort(primary, data.port) : `端口 ${data.port}`;
   nodeAddr.title = addresses.length
-    ? addresses.map((item) => `${item}:${data.port}`).join('\n')
+    ? addresses.map((item) => fmtHostPort(item, data.port)).join('\n')
     : '没有检测到可用的网卡地址';
 }
 
@@ -277,8 +306,8 @@ function renderLinks(force = false) {
     const status = link.status || { state: 'idle' };
     const meta = STATUS[status.state] || STATUS.idle;
     const remote = link.remoteSubdir
-      ? `${link.host}:${link.port}/${link.remoteSubdir}`
-      : `${link.host}:${link.port}`;
+      ? `${fmtHostPort(link.host, link.port)}/${link.remoteSubdir}`
+      : fmtHostPort(link.host, link.port);
     const id = esc(link.id);
     const error = status.lastError && status.state === 'error' ? status.lastError : '';
     return `
@@ -398,6 +427,7 @@ function openContextMenu(anchor, id, items) {
 
 function openModal({ title, subtitle = '', iconName = '#i-folder', tone = '', body, okText = '确定', danger = false, hideCancel = false, onOk }) {
   app.modal = { onOk, resolve: null };
+  app.modalCleanup = null;
   $('#modalTitle').textContent = title;
   $('#modalSubtitle').textContent = subtitle;
   const iconBox = $('#modalIcon');
@@ -419,6 +449,15 @@ function closeModal(result = false) {
   $('#modalBackdrop').classList.add('hidden');
   const modal = app.modal;
   app.modal = null;
+  if (!result && app.modalCleanup) {
+    const cleanup = app.modalCleanup;
+    app.modalCleanup = null;
+    try {
+      cleanup();
+    } catch {
+      /* ignore */
+    }
+  }
   if (modal && modal.resolve) modal.resolve(result);
 }
 
@@ -501,7 +540,7 @@ function infoRow(label, value, help) {
 function openShareInfo(share) {
   const data = app.data || {};
   const addresses = data.addresses || [];
-  const host = addresses[0] || '未检测到地址';
+  const host = data.displayAddress || addresses[0] || '未检测到地址';
   const port = data.port || '';
   openModal({
     title: '连接信息',
@@ -545,9 +584,103 @@ function openHelp() {
           </ol>
         </div>
       </div>
-      <p class="hint">授权码等同于这个文件夹的密码。</p>`,
+      <p class="hint">授权码等同于这个文件夹的密码。关闭窗口会最小化到托盘继续同步，可在「设置」里改成直接退出、切换主题或修改节点名称。</p>`,
     onOk: async () => true,
   });
+}
+
+function syncSettingsControls() {
+  const draft = app.settingsDraft;
+  if (!draft) return;
+  $$('#s_theme [data-theme-opt]').forEach((btn) => btn.classList.toggle('active', btn.dataset.themeOpt === draft.theme));
+  $$('#s_close [data-close-opt]').forEach((btn) => btn.classList.toggle('active', btn.dataset.closeOpt === draft.closeAction));
+  const tipRow = $('#s_tipRow');
+  if (tipRow) tipRow.classList.toggle('dim', draft.closeAction === 'quit');
+}
+
+function openSettings() {
+  const data = app.data || {};
+  const settings = data.settings || {
+    theme: app.themeMode,
+    closeAction: 'tray',
+    trayTipDismissed: false,
+    nodeName: data.node || '',
+  };
+  const savedTheme = settings.theme || 'dark';
+  app.settingsDraft = { theme: savedTheme, closeAction: settings.closeAction || 'tray' };
+  const active = (flag) => (flag ? 'active' : '');
+  openModal({
+    title: '设置',
+    subtitle: '外观、关闭行为和本机信息。',
+    iconName: '#i-settings',
+    okText: '保存',
+    body: `
+      <div class="form-step">
+        <div class="step-head"><div><strong>外观</strong><small>切换主题，立即预览。</small></div></div>
+        <div class="step-body">
+          <div class="field">
+            <span>主题</span>
+            <div class="seg" id="s_theme">
+              <button type="button" data-theme-opt="dark" class="${active(app.settingsDraft.theme === 'dark')}">深色</button>
+              <button type="button" data-theme-opt="light" class="${active(app.settingsDraft.theme === 'light')}">浅色</button>
+              <button type="button" data-theme-opt="system" class="${active(app.settingsDraft.theme === 'system')}">跟随系统</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="form-step">
+        <div class="step-head"><div><strong>窗口</strong><small>点窗口右上角关闭按钮时的行为。</small></div></div>
+        <div class="step-body">
+          <div class="field">
+            <span>关闭窗口时</span>
+            <div class="seg" id="s_close">
+              <button type="button" data-close-opt="tray" class="${active(app.settingsDraft.closeAction === 'tray')}">最小化到托盘</button>
+              <button type="button" data-close-opt="quit" class="${active(app.settingsDraft.closeAction === 'quit')}">直接退出</button>
+            </div>
+          </div>
+          <label class="option-row" id="s_tipRow">
+            <span class="option-text"><strong>关闭到托盘时提醒</strong><small>第一次最小化到托盘时弹一次提示，可在提示里勾选不再提醒。</small></span>
+            <span class="switch"><input type="checkbox" id="s_tip" ${settings.trayTipDismissed ? '' : 'checked'} /><span class="track"></span></span>
+          </label>
+        </div>
+      </div>
+      <div class="form-step">
+        <div class="step-head"><div><strong>本机</strong><small>对方收到文件时，日志里会显示这个名称。</small></div></div>
+        <div class="step-body">
+          <label class="field"><span>节点名称</span><input id="s_node" type="text" maxlength="32" value="${esc(settings.nodeName || '')}" placeholder="例如：小王的电脑" /></label>
+        </div>
+      </div>
+      <div class="form-step">
+        <div class="step-head"><div><strong>数据</strong></div></div>
+        <div class="step-body">
+          <div class="input-row">
+            <input id="s_datadir" type="text" value="${esc(data.dataDir || '')}" readonly />
+            <button type="button" class="btn ghost" id="s_openDir">打开</button>
+          </div>
+        </div>
+      </div>
+      <p class="hint about-line">Handoff <strong>v${esc((app.info && app.info.version) || '')}</strong> · 组网内实时文件直送</p>`,
+    onOk: async () => {
+      const draft = app.settingsDraft || {};
+      const saved = await call('updateSettings', {
+        theme: draft.theme,
+        closeAction: draft.closeAction,
+        trayTipDismissed: !$('#s_tip').checked,
+        nodeName: $('#s_node').value.trim(),
+      });
+      app.settingsDraft = null;
+      app.modalCleanup = null;
+      applyTheme(saved.theme);
+      await refreshState(true);
+      toast('设置已保存');
+      return true;
+    },
+  });
+  app.modalCleanup = () => {
+    app.settingsDraft = null;
+    applyTheme(savedTheme);
+  };
+  syncSettingsControls();
 }
 
 function openShareForm(share = null) {
@@ -633,21 +766,23 @@ function openLinkForm() {
         </div>
         <div class="step-body">
           <textarea id="f_pair" placeholder="粘贴授权码"></textarea>
+          <div class="field">
+            <span>指定地址（可选）<small>填了就先连它，握手成功直接使用，不再逐个尝试授权码里的地址</small></span>
+            <div class="input-row">
+              <input id="f_host" type="text" placeholder="留空则自动尝试授权码里的地址" />
+              <input id="f_port" type="text" class="port-input" placeholder="端口（可选）" />
+            </div>
+          </div>
           <details class="advanced">
-            <summary>${icon('#i-chevron')}手动填写共享 ID / 令牌</summary>
+            <summary>${icon('#i-chevron')}没有授权码？手动填写共享 ID / 令牌</summary>
             <div class="advanced-body">
-              <p class="hint">共享 ID 用来定位对方的授权文件夹，令牌是写入凭证。让对方在「接收」页卡片「⋯」→「连接信息」中复制。</p>
-              <div class="input-row">
-                <label class="field" style="flex:1"><span>地址</span><input id="f_host" type="text" placeholder="100.64.0.2" /></label>
-                <label class="field" style="width:110px"><span>端口</span><input id="f_port" type="text" placeholder="8787" /></label>
-              </div>
+              <p class="hint">手动连接时：填好上面的地址和端口，再填对方「接收」页卡片「⋯」→「连接信息」里的共享 ID 和令牌。</p>
               <div class="input-row">
                 <label class="field" style="flex:1"><span>共享 ID<small>定位授权文件夹</small></span><input id="f_sid" type="text" placeholder="sh_xxxx" /></label>
                 <label class="field" style="flex:1"><span>令牌<small>写入凭证</small></span><input id="f_token" type="text" placeholder="令牌" /></label>
               </div>
             </div>
           </details>
-          <p class="hint">手动填写时，让对方在「接收」页卡片「⋯」→「连接信息」提供共享 ID 和令牌。</p>
         </div>
       </div>
       <div class="form-step">
@@ -679,6 +814,8 @@ function openLinkForm() {
       </div>`,
     onOk: async () => {
       const pair = $('#f_pair').value.trim();
+      const host = $('#f_host').value.trim();
+      const portText = $('#f_port').value.trim();
       const payload = {
         name: $('#f_name').value.trim(),
         localDir: $('#f_local').value.trim(),
@@ -686,11 +823,10 @@ function openLinkForm() {
         mirrorDelete: $('#f_mirror').checked,
         excludes: collectExcludes(),
       };
-      if (pair) {
-        payload.pair = pair;
-      } else {
-        payload.host = $('#f_host').value.trim();
-        payload.port = Number($('#f_port').value.trim() || 8787);
+      if (pair) payload.pair = pair;
+      if (host) payload.host = host;
+      if (portText) payload.port = Number(portText);
+      if (!pair) {
         payload.shareId = $('#f_sid').value.trim();
         payload.token = $('#f_token').value.trim();
       }
@@ -918,6 +1054,8 @@ async function refreshState(force = false) {
   try {
     app.data = await call('getState');
     setOnline(true);
+    const mode = app.data && app.data.settings && app.data.settings.theme;
+    if (mode && !app.settingsDraft && mode !== app.themeMode) applyTheme(mode);
     renderAll(force);
   } catch {
     setOnline(false);
@@ -953,6 +1091,7 @@ $('#btnPrimary').addEventListener('click', () => {
 });
 
 $('#btnHelp').addEventListener('click', openHelp);
+$('#btnSettings').addEventListener('click', openSettings);
 
 function flushPendingCards() {
   if (app.sharePending) renderShares();
@@ -1056,6 +1195,31 @@ document.addEventListener('click', async (event) => {
     return;
   }
 
+  if (event.target.closest('#s_openDir')) {
+    event.preventDefault();
+    call('openDataDir').catch((error) => toast(cleanError(error), 'error'));
+    return;
+  }
+
+  const themeOption = event.target.closest('[data-theme-opt]');
+  if (themeOption) {
+    event.preventDefault();
+    if (!app.settingsDraft) return;
+    app.settingsDraft.theme = themeOption.dataset.themeOpt;
+    applyTheme(app.settingsDraft.theme);
+    syncSettingsControls();
+    return;
+  }
+
+  const closeOption = event.target.closest('[data-close-opt]');
+  if (closeOption) {
+    event.preventDefault();
+    if (!app.settingsDraft) return;
+    app.settingsDraft.closeAction = closeOption.dataset.closeOpt;
+    syncSettingsControls();
+    return;
+  }
+
   const menuTrigger = event.target.closest('[data-action="menuShare"], [data-action="menuLink"]');
   if (menuTrigger) {
     event.preventDefault();
@@ -1075,8 +1239,9 @@ document.addEventListener('click', async (event) => {
   app.view = currentView();
   try {
     app.info = await call('appInfo');
-    $('#version').textContent = `Handoff v${app.info.version}`;
-    $('#version').title = app.info.dataDir;
+    const versionEl = $('#settingsVersion');
+    if (versionEl) versionEl.textContent = `v${app.info.version}`;
+    document.title = `Handoff v${app.info.version}`;
   } catch {
     /* keep default */
   }

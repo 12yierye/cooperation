@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const { Peer } = require('./client');
 const { DEFAULT_EXCLUDES, isExcluded, joinRel } = require('./paths');
-const { humanSize } = require('./util');
+const { humanSize, formatHostPort } = require('./util');
 
 const SCAN_INTERVAL = 1000;
 const STABILITY_PASSES = 2;
@@ -37,10 +37,11 @@ class LinkWorker {
   }
 
   async _loadIndex(root) {
+    const empty = { files: new Map(), dirs: new Set() };
     try {
       const raw = await fs.promises.readFile(this._indexFile(), 'utf8');
       const data = JSON.parse(raw);
-      if (data.root !== root || !data.files || typeof data.files !== 'object') return new Map();
+      if (data.root !== root || !data.files || typeof data.files !== 'object') return empty;
       const files = new Map();
       for (const [rel, meta] of Object.entries(data.files)) {
         if (!Array.isArray(meta) || meta.length < 2) continue;
@@ -51,19 +52,21 @@ class LinkWorker {
           dev: Number(meta[3]) || 0,
         });
       }
-      return files;
+      const dirs = new Set(Array.isArray(data.dirs) ? data.dirs.filter((item) => typeof item === 'string' && item) : []);
+      return { files, dirs };
     } catch {
-      return new Map();
+      return empty;
     }
   }
 
-  async _saveIndex(root, synced) {
+  async _saveIndex(root, synced, syncedDirs) {
     if (!this._alive()) return;
     const files = {};
     for (const [rel, meta] of synced) {
       files[rel] = [meta.size, meta.mtime, meta.ino || 0, meta.dev || 0];
     }
-    const payload = JSON.stringify({ root, files });
+    const dirs = [...(syncedDirs || [])].sort();
+    const payload = JSON.stringify({ root, files, dirs });
     if (payload === this.indexPayload) return;
     this.indexPayload = payload;
     const target = this._indexFile();
@@ -215,7 +218,7 @@ class LinkWorker {
     if (!link || !link.enabled) return;
 
     this._status('connecting');
-    this._log('info', `开始同步 ${link.localDir} → ${link.host}:${link.port}`);
+    this._log('info', `开始同步 ${link.localDir} → ${formatHostPort(link.host, link.port)}`);
 
     const peer = new Peer({
       host: link.host,
@@ -223,21 +226,26 @@ class LinkWorker {
       shareId: link.shareId,
       token: link.token,
       timeout: 30000,
+      node: this.service.state.data.nodeName,
     });
 
     let remote = null;
+    let remoteTruncated = false;
     try {
-      remote = await peer.manifest();
-      this._log('info', `对方已有 ${Object.keys(remote).length} 个文件`);
+      const manifest = await peer.manifest();
+      remote = manifest.files;
+      remoteTruncated = manifest.truncated;
+      this._log('info', `对方已有 ${Object.keys(remote).length} 个文件${remoteTruncated ? '（清单超出上限，仅比对前部）' : ''}`);
     } catch (error) {
-      this._log('warn', `读取对方文件失败，将重新发送：${error.message}`);
+      // 读不到清单时保留本地索引，只跳过远端比对，避免整目录重传
+      this._log('warn', `读取对方文件失败，跳过远端比对：${error.message}`);
       remote = null;
     }
 
-    let synced = await this._loadIndex(path.resolve(link.localDir));
-    if (!remote) {
-      synced = new Map();
-    } else {
+    const loaded = await this._loadIndex(path.resolve(link.localDir));
+    let synced = loaded.files;
+    let syncedDirs = loaded.dirs;
+    if (remote && !remoteTruncated) {
       const prefix = link.remoteSubdir || '';
       for (const [rel, meta] of [...synced]) {
         const remoteRel = joinRel(prefix, rel);
@@ -248,7 +256,7 @@ class LinkWorker {
       }
     }
     let pending = new Map();
-    const knownDirs = new Set();
+    const knownDirs = new Set(syncedDirs);
 
     while (!this.stopped) {
       const current = this.service.state.getLink(this.linkId);
@@ -355,6 +363,7 @@ class LinkWorker {
       // 中途被暂停或重启：不写索引，避免把没来得及处理的文件当成新文件重传
       if (interrupted) break;
 
+      let nextDirs = new Set(scan.dirs);
       if (current.mirrorDelete && synced.size) {
         const gone = [...synced.keys()].filter((rel) => !scan.files.has(rel));
         const limit = Math.max(20, Math.floor(synced.size * 0.5));
@@ -386,8 +395,39 @@ class LinkWorker {
         }
       }
 
+      // 文件夹在文件之后删，从深到浅；非空（含对方自己的文件）会失败并留到下一轮
+      if (current.mirrorDelete && syncedDirs.size) {
+        const pendingDirs = new Set([...syncedDirs].filter((dir) => !scan.dirs.has(dir)));
+        if (pendingDirs.size) {
+          const dirLimit = Math.max(20, Math.floor(syncedDirs.size * 0.5));
+          if (pendingDirs.size > dirLimit) {
+            for (const dir of pendingDirs) nextDirs.add(dir);
+            this._warn(`本地一次减少 ${pendingDirs.size} 个文件夹，超过单轮上限 ${dirLimit}，本轮跳过同步删除`);
+          } else {
+            const list = [...pendingDirs].sort((a, b) => b.split('/').length - a.split('/').length);
+            let removedDirs = 0;
+            for (const dir of list) {
+              if (this.stopped) {
+                interrupted = true;
+                break;
+              }
+              try {
+                await peer.rmdir(joinRel(current.remoteSubdir, dir));
+                removedDirs += 1;
+              } catch (error) {
+                nextDirs.add(dir);
+                this._warn(`删除远端文件夹失败：${error.message}`);
+              }
+            }
+            if (removedDirs) this._log('info', `已同步删除 ${removedDirs} 个远端文件夹`);
+            if (interrupted) break;
+          }
+        }
+      }
+
       synced = nextSynced;
-      await this._saveIndex(path.resolve(current.localDir), synced);
+      syncedDirs = nextDirs;
+      await this._saveIndex(path.resolve(current.localDir), synced, syncedDirs);
       if (!failed) this._status('watching');
       if (sent > 10) this._log('info', `本轮共发送 ${sent} 个文件`);
 
@@ -431,6 +471,12 @@ class Hub {
   startEnabled() {
     for (const link of this.service.state.data.links) {
       if (link.enabled) this.start(link.id);
+    }
+  }
+
+  restartAll() {
+    for (const link of this.service.state.data.links) {
+      if (link.enabled) this.restart(link.id);
     }
   }
 

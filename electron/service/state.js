@@ -8,6 +8,19 @@ const { newId, newToken, nowIso } = require('./util');
 
 const DEFAULT_PORT = 8787;
 
+const THEMES = ['dark', 'light', 'system'];
+const CLOSE_ACTIONS = ['tray', 'quit'];
+const DEFAULT_SETTINGS = { theme: 'dark', closeAction: 'tray', trayTipDismissed: false };
+
+function normalizeSettings(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  return {
+    theme: THEMES.includes(source.theme) ? source.theme : DEFAULT_SETTINGS.theme,
+    closeAction: CLOSE_ACTIONS.includes(source.closeAction) ? source.closeAction : DEFAULT_SETTINGS.closeAction,
+    trayTipDismissed: Boolean(source.trayTipDismissed),
+  };
+}
+
 function emptyStats() {
   return { files: 0, bytes: 0, lastAt: null };
 }
@@ -30,6 +43,7 @@ class State {
       version: 1,
       nodeName: os.hostname() || 'handoff',
       port: DEFAULT_PORT,
+      settings: { ...DEFAULT_SETTINGS },
       shares: [],
       links: [],
     };
@@ -40,6 +54,8 @@ class State {
       raw = {};
     }
     const data = { ...defaults, ...(raw && typeof raw === 'object' ? raw : {}) };
+    data.settings = normalizeSettings(data.settings);
+    if (!data.nodeName || typeof data.nodeName !== 'string') data.nodeName = defaults.nodeName;
     data.shares = (Array.isArray(data.shares) ? data.shares : []).filter((share) => share && typeof share === 'object');
     data.links = (Array.isArray(data.links) ? data.links : []).filter((link) => link && typeof link === 'object');
 
@@ -86,6 +102,36 @@ class State {
   setPort(port) {
     this.data.port = Number(port) || DEFAULT_PORT;
     this.dirty = true;
+  }
+
+  /* -------------------------------------------------------------- settings */
+
+  settingsView() {
+    return { ...this.data.settings, nodeName: this.data.nodeName };
+  }
+
+  updateSettings(fields = {}) {
+    const next = {};
+    if (fields.theme !== undefined) {
+      if (!THEMES.includes(fields.theme)) throw new Error('主题设置无效');
+      next.theme = fields.theme;
+    }
+    if (fields.closeAction !== undefined) {
+      if (!CLOSE_ACTIONS.includes(fields.closeAction)) throw new Error('关闭行为设置无效');
+      next.closeAction = fields.closeAction;
+    }
+    if (fields.trayTipDismissed !== undefined) {
+      next.trayTipDismissed = Boolean(fields.trayTipDismissed);
+    }
+    if (fields.nodeName !== undefined) {
+      const name = String(fields.nodeName).trim();
+      if (!name) throw new Error('节点名称不能为空');
+      if (name.length > 32) throw new Error('节点名称不能超过 32 个字');
+      this.data.nodeName = name;
+    }
+    this.data.settings = { ...this.data.settings, ...next };
+    this.dirty = true;
+    return this.settingsView();
   }
 
   /* ---------------------------------------------------------------- shares */
